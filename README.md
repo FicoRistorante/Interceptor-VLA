@@ -55,38 +55,40 @@ flowchart LR
 | `5557` | UDP (JSON) | `target_drone.py` → `oracle.py` | Ground-truth target NED position (data collection only) |
 | `5558` | TCP (Binary) | `gz_cam_bridge` → Python | 12-byte header `(width, height, len)` + raw RGB frame |
 | `5559` | UDP (`"GO"`) | Oracle / VLA Client → Target | Synchronization trigger once the Interceptor reaches 8 m altitude |
+| `5566` / `5567` | UDP (JSON) | Rust Core / Target → `eval/` | Telemetry mirror ports for passive closed-loop benchmarking |
 
 ---
 
 ## 2. Model Architecture (`AeroFlowVLA`)
 
-Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFlowVLA` couples a pretrained Vision-Language Model with a generative Flow-Matching action head:
+Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFlowVLA` couples a pretrained Vision-Language Model with an attention-pooled visual context, an auxiliary target-localization head, and a generative OT-CFM Flow-Matching action head:
 
-```text
-[img_prev (t-0.4s), img_curr (t), Text Prompt]      [Proprioception: 6-D]
-                      │                                       │
-                      ▼                                       │
-     SmolVLM-500M-Instruct (LoRA r=32)                        │
-     • SigLIP Vision Encoder (Image Splitting ON)             │
-     • Multimodal Connector (LoRA)                            │
-     • LLM Backbone (LoRA)                                    │
-                      │                                       │
-                      ▼  all tokens [B, SeqLen, 960]          │
-            AttentionPool (token_pool)                        │
-     • Linear(960->256) + LayerNorm + SiLU                    │
-     • Masked learned attention weights                       │
-                      │                                       │
-                      ▼  pooled_cond [B, 256]                 ▼  State MLP [B, 64]
-                      └──────────────┬────────────────────────┘
-                                     ▼
-                     OT-CFM FlowActionHead (MLP)
-           Input: [x_t (32) | pooled_cond (256) | state (64) | time_emb (64)] = 416
-           3x Hidden (256, LayerNorm + SiLU) -> Output: v_theta [B, 8, 4]
-                                     │
-                 (Inference: 10x Euler steps from t=0 -> t=1)
-                                     ▼
-                 Action Chunk [8 steps x 4 axes]
-                 [[vx, vy, vz, yaw_rate], ...] (1.6 s horizon)
+```mermaid
+flowchart TD
+    IMG["2 Camera Frames\nimg_prev (t - 0.4s) + img_curr (t)"] --> VLM
+    TXT["Task Prompt\n(Intercept or Search)"] --> VLM
+
+    subgraph VLM["SmolVLM-500M-Instruct (LoRA r=32, alpha=64)"]
+        VIS["SigLIP Vision Encoder\n(do_image_splitting = True)"]
+        CONN["Multimodal Connector\n(LoRA on proj)"]
+        LLM["LLM Transformer Backbone\n(LoRA on q, k, v, o_proj)"]
+        VIS --> CONN --> LLM
+    end
+
+    LLM -->|"All Hidden States\n[B, SeqLen, 960]"| POOL["AttentionPool (token_pool)\nLinear(960->256) + Masked Softmax"]
+    POOL -->|"pooled_cond [B, 256]"| AUX["Auxiliary Localization Head\nMLP(256->64->4)"]
+    AUX -->|"Training Loss (0.3x)\n& HUD Target Reticle"| AUX_OUT["rel_yaw, rel_elev,\n1/dist, in_fov"]
+
+    PROPRIO["6-D Proprioception\n[vx, vy, vz, roll, pitch, yaw_rate]\n(No Action History)"] --> S_ENC["State MLP\n(6->64->64)"]
+    TIME["Flow Time t in [0, 1]"] --> T_ENC["SinusoidalTimeEmb\n(scale=1000) + MLP(64)"]
+    NOISE["Noisy Action Chunk x_t\n[B, 8, 4] -> Flat 32"] --> CAT
+
+    POOL -->|"pooled_cond (256)"| CAT["Concat [416-D]"]
+    S_ENC -->|"s_emb (64)"| CAT
+    T_ENC -->|"t_emb (64)"| CAT
+
+    CAT --> FLOW["OT-CFM Velocity Network\n3x Linear(256) + LayerNorm + SiLU"]
+    FLOW -->|"10-Step Euler ODE\nt = 0 -> t = 1"| CHUNK["Physical Action Chunk [8 x 4]\n[[vx, vy, vz, yaw_rate], ...] (1.6 s)"]
 ```
 
 ### Key Design Choices
@@ -95,6 +97,7 @@ Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFl
 3. **Attention Pooling (`AttentionPool`):** Aggregates all valid VLM sequence tokens (including spatial vision patches) instead of squeezing both images through a single end-of-utterance text token.
 4. **No Action-History Shortcut:** Proprioception is strictly the 6-D physical state `[vx_body, vy_body, vz_ned, roll, pitch, yaw_rate]`. Excluding past oracle actions prevents *causal confusion* (copying the previous command instead of looking at the camera).
 5. **OT-CFM Action Chunking:** Predicts an 8-step velocity chunk (1.6 s at 5 Hz) using straight Optimal-Transport conditional flow paths $x_t = (1 - t)x_0 + t x_1$ and a scaled sinusoidal time embedding (`time_scale = 1000.0`). At inference, 10 Euler steps integrate Gaussian noise into smooth physical commands, compensating for network latency by indexing into the chunk using `elapsed / STEP_DT`.
+6. **Auxiliary Target-Localization Head (`aux_head`):** A lightweight auxiliary MLP attached to `pooled_cond` predicts `[rel_yaw_norm, rel_elev_norm, inv_dist, in_fov]` during training (`aux_weight = 0.3`). This forces the vision backbone and `AttentionPool` to localize the target drone from epoch 1, and renders a live red target-estimate reticle on `debug_hud.jpg` at inference.
 
 ---
 
@@ -120,6 +123,24 @@ Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFl
   * `vz`: world-down velocity in NED (m/s, negative = climb, clamped to $\pm 2.5$)
   * `yaw_rate`: yaw angular velocity (rad/s, positive = clockwise/right, clamped to $\pm 2.5$)
 
+### Hierarchical Control Levels
+
+To decouple high-latency VLM inference from agile quadrotor stabilization, control is split into **four nested frequency layers**:
+
+```mermaid
+flowchart TD
+    L1["Level 1: Vision-Language-Action Policy (2.5 - 5 Hz)\nAeroFlowVLA (vla_server.py / vla_inference.py)\nInput: 2 RGB frames + 6-D proprio -> Output: 8-step velocity chunk (1.6 s)"]
+    L2["Level 2: Action-Chunk Dispatcher (20 Hz)\nvla_remote_client.py / vla_inference.py\nLatency-compensated chunk indexing + EMA smoothing + floor guard -> UDP 5555"]
+    L3["Level 3: Real-Time Rust Flight Core (50 Hz)\nrust-flight-core (main.rs + safety.rs)\nSafetyFilter (speed, altitude, radius geofence) + 1.0 s Watchdog + CTBR Controller"]
+    L4["Level 4: PX4 Low-Level Firmware (250 - 1000 Hz)\nPX4 SITL Inner Rate PID + Motor Mixer -> Gazebo Physics"]
+
+    L1 -->|"Action Chunk [8 x 4]\n(HTTP / in-process)"| L2
+    L2 -->|"Body Velocity Setpoint\n{vx, vy, vz, yaw_rate} (UDP 5555)"| L3
+    L3 -->|"Collective Thrust & Body Rates\nSET_ATTITUDE_TARGET (MAVLink 14540)"| L4
+    L4 -.->|"Telemetry: Pos, Vel, Attitude\n(MAVLink -> UDP 5556)"| L3
+    L3 -.->|"State Feedback (UDP 5556)"| L2
+```
+
 ### Rust Flight Core ([`rust-flight-core/src/main.rs`](rust-flight-core/src/main.rs) & [`safety.rs`](rust-flight-core/src/safety.rs))
 Decouples high-level AI inference from 50 Hz low-level flight stabilization:
 1. **Automated Arming & Takeoff:** Streams setpoints, arms PX4 in Offboard mode, and climbs safely to 8 m.
@@ -131,9 +152,13 @@ Decouples high-level AI inference from 50 Hz low-level flight stabilization:
 
 ## 5. Quick Start
 
-### Prerequisites
+### Prerequisites & Configuration
 * Linux host with Docker & Docker Compose (`xhost +local:docker` for Gazebo GUI)
 * Google Colab GPU (T4 / L4 / A100) or local CUDA GPU for training and inference
+* Copy `.env.example` to `.env` (gitignored) to configure optional secrets such as `NTFY_TOPIC` or custom defaults without committing credentials:
+  ```bash
+  cp .env.example .env
+  ```
 
 ### Step 1: Collect Training Data with the Oracle
 Runs the simulation in real time (`PX4_SIM_SPEED_FACTOR=1.0`) with randomized target maneuvers (`lissajous`, `jinking`, `stop_and_go`), automatically stops at `MAX_FRAMES`, and zips the dataset for Colab:
@@ -199,16 +224,27 @@ Ensure **Mirror Symmetry ≥ 75% (`PASS`)** before moving to closed-loop flight.
 ./run_pipeline.sh infer
 ```
 
+### Step 5: Closed-Loop Flight Benchmarking
+While either the Oracle or the VLA is flying in Gazebo, run the passive benchmark logger in a second terminal to record objective tracking KPIs (mean/median distance, time-in-FOV %, bearing error, collision count):
+
+```bash
+python3 eval/closed_loop_metrics.py --label vla_v3 --duration 60 --out eval/vla_v3.json
+```
+
 ---
 
 ## 6. Repository Structure
 
 ```text
 vla-interceptor/
+├── .env.example                   # Environment & secrets template (copy to gitignored .env)
+├── .gitignore                     # Excludes .env, build artifacts, datasets & checkpoints
 ├── docker-compose.yaml            # Orchestration for sim, Rust core, target, oracle & VLA
 ├── run_pipeline.sh                # Helper script for collect / infer / pack / stop
 ├── run_remote.sh                  # Launches sim + Rust core + target + remote thin client
 ├── docker/                        # Dockerfiles for Gazebo/PX4, Rust, Python, and VLA
+├── eval/
+│   └── closed_loop_metrics.py     # Passive closed-loop tracking KPI logger (UDP 5566/5567)
 ├── sim/
 │   ├── start_multi_drone.sh       # Spawns Interceptor (x500_mono_cam), Target (x500) & bridge
 │   └── gz_cam_bridge.cpp          # C++ Gazebo Transport -> TCP 5558 raw RGB streamer
