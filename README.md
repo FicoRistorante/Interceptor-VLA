@@ -61,37 +61,64 @@ flowchart LR
 
 ## 2. Model Architecture (`AeroFlowVLA`)
 
-Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFlowVLA` couples a pretrained Vision-Language Model with an attention-pooled visual context, an auxiliary target-localization head, and a generative OT-CFM Flow-Matching action head:
+Implemented in [`vla-training/model_vla.py`](vla-training/model_vla.py), `AeroFlowVLA` decouples **high-level visual-temporal understanding** (`SmolVLM-500M`, executed once per frame) from **continuous trajectory generation** (a swappable OT-CFM Flow-Matching head executed over 10 Euler refinement steps).
+
+### 2.1 High-Level `AeroFlowVLA` Overview
 
 ```mermaid
 flowchart TD
     IMG["2 Camera Frames\nimg_prev (t - 0.4s) + img_curr (t)"] --> VLM
     TXT["Task Prompt\n(Intercept or Search)"] --> VLM
 
-    subgraph VLM["SmolVLM-500M-Instruct (LoRA r=32, alpha=64)"]
-        VIS["SigLIP Vision Encoder\n(do_image_splitting = True)"]
+    subgraph VLM["SmolVLM-500M-Instruct (LoRA r=32, alpha=64) - Runs 1x per Frame"]
+        VIS["SigLIP Vision Encoder\n(LoRA on q, k, v, out_proj)"]
         CONN["Multimodal Connector\n(LoRA on proj)"]
         LLM["LLM Transformer Backbone\n(LoRA on q, k, v, o_proj)"]
         VIS --> CONN --> LLM
     end
 
-    LLM -->|"All Hidden States\n[B, SeqLen, 960]"| POOL["AttentionPool (token_pool)\nLinear(960->256) + Masked Softmax"]
-    POOL -->|"pooled_cond [B, 256]"| AUX["Auxiliary Localization Head\nMLP(256->64->4)"]
-    AUX -->|"Training Loss (0.3x)\n& HUD Target Reticle"| AUX_OUT["rel_yaw, rel_elev,\n1/dist, in_fov"]
+    LLM -->|"All Sequence Tokens\n[B, SeqLen, 960]"| MEM["VLM Memory Projection\nLinear(960->256) + LayerNorm + SiLU"]
 
-    PROPRIO["6-D Proprioception\n[vx, vy, vz, roll, pitch, yaw_rate]\n(No Action History)"] --> S_ENC["State MLP\n(6->64->64)"]
-    TIME["Flow Time t in [0, 1]"] --> T_ENC["SinusoidalTimeEmb\n(scale=1000) + MLP(64)"]
-    NOISE["Noisy Action Chunk x_t\n[B, 8, 4] -> Flat 32"] --> CAT
+    MEM -->|"Auxiliary Supervision"| POOL["AttentionPool -> Aux Head\n(rel_yaw, rel_elev, 1/dist, in_fov)"]
+    POOL --> HUD["Training Loss (0.3x)\n& Live HUD Target Reticle"]
 
-    POOL -->|"pooled_cond (256)"| CAT["Concat [416-D]"]
-    S_ENC -->|"s_emb (64)"| CAT
-    T_ENC -->|"t_emb (64)"| CAT
-
-    CAT --> FLOW["OT-CFM Velocity Network\n3x Linear(256) + LayerNorm + SiLU"]
-    FLOW -->|"10-Step Euler ODE\nt = 0 -> t = 1"| CHUNK["Physical Action Chunk [8 x 4]\n[[vx, vy, vz, yaw_rate], ...] (1.6 s)"]
+    PROPRIO["6-D Proprioception\n[vx, vy, vz, roll, pitch, yaw_rate]\n(No Action History)"] --> HEAD
+    MEM -->|"Full Token Memory\n[B, SeqLen, 256]"| HEAD["Swappable OT-CFM Action Head\nHEAD_TYPE = transformer | mlp\n(10 Euler Refinement Steps)"]
+    HEAD --> CHUNK["Physical Action Chunk [8 x 4]\n[[vx, vy, vz, yaw_rate], ...] (1.6 s)"]
 ```
 
-### Swappable OT-CFM Action Heads (`HEAD_TYPE=mlp` vs. `HEAD_TYPE=transformer`)
+### 2.2 Detailed `TransformerActionExpert` Head (`HEAD_TYPE=transformer`)
+
+Inspired by $\pi_0$ and `SmolVLA`, the Transformer Action Expert preserves all VLM tokens from both frames separately in memory and refines 8 dedicated Action Tokens alongside a prepended State Token:
+
+```mermaid
+flowchart TD
+    PROPRIO["6-D Proprioception\n[B, 6]"] --> S_IN["State Encoder\nLinear(6->256) + LN + SiLU\nState Token [B, 1, 256]"]
+    XT["Noisy Action Chunk x_t\n[B, 8, 4]"] --> A_IN["Action Tokenizer\nLinear(4->256) + Learned Step PosEmb\n8 Action Tokens [B, 8, 256]"]
+    T_IN["Flow Time t in [0, 1]"] --> T_EMB["SinusoidalTimeEmb (scale=1000)\n+ Linear(64->256) + SiLU"]
+
+    S_IN --> CONCAT["Concat [State | Act_0 .. Act_7]\n+ Broadcast Add t_emb -> [B, 9, 256]"]
+    A_IN --> CONCAT
+    T_EMB --> CONCAT
+
+    subgraph DEC["4x Pre-LN TransformerDecoderLayer (d_model=256, 4 Heads)"]
+        direction TB
+        SA["1. LayerNorm -> Multi-Head Self-Attention\n(9 tokens attend to each other) + Residual"]
+        CA["2. LayerNorm -> Multi-Head Cross-Attention\n(Q: 9 tokens | K,V: ALL VLM tokens) + Residual"]
+        FFN["3. LayerNorm -> FFN (256->1024->256, GELU)\n+ Residual"]
+        SA --> CA --> FFN
+    end
+
+    MEM["VLM Memory [B, SeqLen, 256]\n(Computed 1x before Euler loop)"] -->|"K, V + Padding Mask"| CA
+    CONCAT --> SA
+    FFN --> SLICE["Drop State Token -> [B, 8, 256]\nLayerNorm -> Linear(256->4)"]
+    SLICE --> VEL["Predicted Velocity Field v_theta [B, 8, 4]"]
+    VEL --> EULER["Euler Update: x_{t+dt} = x_t + v_theta * dt\n(Repeat 10x: t = 0.0 -> 1.0)"]
+    EULER -.->|"Next step x_{t+dt}"| XT
+    EULER -->|"t = 1.0 + Denormalize"| OUT["Physical Action Chunk [8 x 4]"]
+```
+
+### 2.3 Swappable OT-CFM Action Heads (`HEAD_TYPE=mlp` vs. `HEAD_TYPE=transformer`)
 
 `AeroFlowVLA` supports two interchangeable Flow-Matching action heads selected via the `HEAD_TYPE` environment variable (and automatically persisted in `head_config.json` inside each checkpoint):
 
@@ -106,12 +133,12 @@ flowchart TD
 | **10-Step Euler Latency** | ~1 ms on GPU | ~4–6 ms on GPU |
 
 ### Key Design Choices
-1. **Two-Frame Temporal Input (`FRAME_DELTA = 2`, 0.4 s gap):** Provides implicit optical flow so the policy perceives both target bearing and relative motion.
-2. **High-Resolution Image Splitting (`do_image_splitting = True`):** Prevents a small `x500` quadrotor at 4–10 m distance from vanishing into an aggressive single-tile downsampling grid.
-3. **Attention Pooling (`AttentionPool`):** Aggregates all valid VLM sequence tokens (including spatial vision patches) instead of squeezing both images through a single end-of-utterance text token.
+1. **Two-Frame Temporal Input (`FRAME_DELTA = 2`, 0.4 s gap):** Provides implicit optical flow so the policy perceives both target bearing and relative velocity.
+2. **Real-Time 512 px Encoding (`DO_IMAGE_SPLITTING=0` default, optional `1`):** Setting `size={"longest_edge": 512}` avoids CPU upscaling overhead while keeping ~90 ms GPU inference and ~1–2° target localization accuracy; multi-tile splitting (`DO_IMAGE_SPLITTING=1`) remains available for ultra-distant targets.
+3. **Full-Token Cross-Attention + Auxiliary `AttentionPool`:** In `TransformerActionExpert`, the 8 Action Tokens attend directly over all `img_prev` and `img_curr` tokens without collapsing temporal motion differences into a single vector, while `AttentionPool` drives the auxiliary localization head.
 4. **No Action-History Shortcut:** Proprioception is strictly the 6-D physical state `[vx_body, vy_body, vz_ned, roll, pitch, yaw_rate]`. Excluding past oracle actions prevents *causal confusion* (copying the previous command instead of looking at the camera).
 5. **OT-CFM Action Chunking:** Predicts an 8-step velocity chunk (1.6 s at 5 Hz) using straight Optimal-Transport conditional flow paths $x_t = (1 - t)x_0 + t x_1$ and a scaled sinusoidal time embedding (`time_scale = 1000.0`). At inference, 10 Euler steps integrate Gaussian noise into smooth physical commands, compensating for network latency by indexing into the chunk using `elapsed / STEP_DT`.
-6. **Auxiliary Target-Localization Head (`aux_head`):** A lightweight auxiliary MLP attached to `pooled_cond` predicts `[rel_yaw_norm, rel_elev_norm, inv_dist, in_fov]` during training (`aux_weight = 0.3`). This forces the vision backbone and `AttentionPool` to localize the target drone from epoch 1, and renders a live red target-estimate reticle on `debug_hud.jpg` at inference.
+6. **Auxiliary Target-Localization Head (`aux_head`):** A lightweight auxiliary MLP attached to `AttentionPool` predicts `[rel_yaw_norm, rel_elev_norm, inv_dist, in_fov]` during training (`aux_weight = 0.3`). This forces the vision backbone to localize the target drone from epoch 1 and renders a live red target-estimate reticle on `debug_hud.jpg` at inference.
 
 ---
 
