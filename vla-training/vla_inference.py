@@ -19,7 +19,7 @@ from PIL import Image
 from peft import PeftModel
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from model_vla import AeroFlowVLA, CHUNK_SIZE, build_proprio_vector
+from model_vla import AeroFlowVLA, CHUNK_SIZE, build_proprio_vector, load_head_config
 
 # ==========================================
 # CONFIGURATION
@@ -62,13 +62,22 @@ def recv_exact(sock: socket.socket, n: int) -> bytes | None:
 
 
 def load_vla(device: torch.device, dtype: torch.dtype):
-    print(f"[VLA] Loading AeroFlowVLA from '{CKPT_DIR}' on {device} ({dtype})...")
+    head_cfg = load_head_config(CKPT_DIR)
+    print(
+        f"[VLA] Loading AeroFlowVLA from '{CKPT_DIR}' on {device} ({dtype}) | "
+        f"Head: {head_cfg['head_type']}..."
+    )
     processor = AutoProcessor.from_pretrained(f"{CKPT_DIR}/processor")
     base_vlm = AutoModelForImageTextToText.from_pretrained(MODEL_ID, torch_dtype=dtype).to(device)
     vlm = PeftModel.from_pretrained(base_vlm, f"{CKPT_DIR}/vlm_lora").merge_and_unload()
 
     cond_dim = base_vlm.config.text_config.hidden_size
-    model = AeroFlowVLA(vlm=vlm, cond_dim=cond_dim).to(device)
+    model = AeroFlowVLA(
+        vlm=vlm,
+        cond_dim=cond_dim,
+        head_type=head_cfg["head_type"],
+        expert_layers=head_cfg["expert_layers"],
+    ).to(device)
     model.action_head.load_state_dict(
         torch.load(f"{CKPT_DIR}/action_head.pt", map_location=device, weights_only=True)
     )

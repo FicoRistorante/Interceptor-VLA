@@ -1,9 +1,14 @@
 """
-AeroFlowVLA: Vision-Language-Action model with Attention Pooling and
-Optimal-Transport Conditional Flow Matching (OT-CFM) Action Chunking.
+AeroFlowVLA: Vision-Language-Action model supporting two swappable OT-CFM action heads:
+  1. `mlp`         (`FlowActionHead`): Compact MLP flow head conditioned on AttentionPool.
+  2. `transformer` (`TransformerActionExpert`): Pi0 / SmolVLA-style Transformer decoder
+     with dedicated Action Tokens, a State Token, Self-Attention across chunk steps,
+     and Cross-Attention directly into all VLM sequence tokens.
 """
 
+import json
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -295,23 +300,255 @@ class FlowActionHead(nn.Module):
 
 
 # ==========================================
+# TRANSFORMER ACTION EXPERT (PI0 / SMOLVLA STYLE)
+# ==========================================
+class TransformerActionExpert(nn.Module):
+    """
+    Transformer-based OT-CFM Action Expert (inspired by Pi0 / SmolVLA).
+
+    Architecture & terminology:
+      - Action Tokens [B, CHUNK_SIZE, d_model]: Each future action step k in 0..7 is
+        embedded independently via Linear(4 -> d_model) + learned step positional embedding.
+      - State Token [B, 1, d_model]: The 6-D proprioception vector is projected into a
+        single token prepended to the action tokens (sequence length = 1 + 8 = 9).
+      - Time Conditioning: Continuous flow time t in [0, 1] is embedded via scaled
+        SinusoidalTimeEmb and added to all tokens before decoding.
+      - Self-Attention: All 9 tokens ([State, Act_0 .. Act_7]) attend to each other so
+        the predicted 8-step trajectory is temporally smooth and physically consistent.
+      - Cross-Attention: Action and state tokens attend directly over ALL valid VLM
+        hidden states (memory), avoiding any single-vector bottleneck for small targets.
+      - Auxiliary Head: Shares an AttentionPool over VLM memory to supervise target
+        localization (rel_yaw, rel_elev, 1/dist, in_fov) from epoch 1 onward.
+    """
+
+    def __init__(
+        self,
+        cond_dim: int,
+        state_dim: int = STATE_DIM,
+        action_dim: int = ACTION_DIM,
+        chunk_size: int = CHUNK_SIZE,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 4,
+    ):
+        super().__init__()
+        self.action_dim = action_dim
+        self.chunk_size = chunk_size
+        self.d_model = d_model
+
+        # Project VLM hidden states once into the expert's d_model space (KV memory)
+        self.vlm_proj = nn.Sequential(
+            nn.Linear(cond_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+
+        # Auxiliary localization head (operates on attention-pooled VLM memory)
+        self.token_pool = AttentionPool(in_dim=d_model, out_dim=d_model)
+        self.aux_head = nn.Sequential(
+            nn.Linear(d_model, 64),
+            nn.SiLU(),
+            nn.Linear(64, AUX_DIM),
+        )
+
+        # Tokenizers for noisy action chunk, proprioception state, and flow time t
+        self.action_in = nn.Linear(action_dim, d_model)
+        self.state_in = nn.Sequential(
+            nn.Linear(state_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
+        # Learned temporal step embeddings for Action Tokens 0..CHUNK_SIZE-1
+        self.action_pos_emb = nn.Parameter(torch.randn(1, chunk_size, d_model) * 0.02)
+        self.time_mlp = nn.Sequential(
+            SinusoidalTimeEmb(64, time_scale=1000.0),
+            nn.Linear(64, d_model),
+            nn.SiLU(),
+        )
+
+        # Pre-LayerNorm Transformer Decoder stack (Self-Attention + Cross-Attention + FFN)
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=d_model * 4,
+            dropout=0.05,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
+        self.out_norm = nn.LayerNorm(d_model)
+        self.action_out = nn.Linear(d_model, action_dim)
+
+    def encode_memory(self, vlm_tokens: torch.Tensor) -> torch.Tensor:
+        """Projects VLM hidden states once before the 10-step Euler refinement loop."""
+        return self.vlm_proj(vlm_tokens)  # [B, SeqLen, d_model]
+
+    def forward_velocity(
+        self,
+        noisy_actions: torch.Tensor,
+        t: torch.Tensor,
+        memory: torch.Tensor,
+        memory_key_padding_mask: torch.Tensor,
+        proprio_state: torch.Tensor,
+    ) -> torch.Tensor:
+        # 1. Build [State Token | Action Token 0..7] sequence: [B, 1 + CHUNK_SIZE, d_model]
+        state_tok = self.state_in(proprio_state).unsqueeze(1)
+        act_toks = self.action_in(noisy_actions) + self.action_pos_emb
+        tokens = torch.cat([state_tok, act_toks], dim=1)
+
+        # 2. Inject continuous flow time t into all tokens
+        t_emb = self.time_mlp(t).unsqueeze(1)
+        tokens = tokens + t_emb
+
+        # 3. Self-Attention across [State, Actions] + Cross-Attention over all VLM tokens
+        decoded = self.decoder(
+            tgt=tokens,
+            memory=memory,
+            memory_key_padding_mask=memory_key_padding_mask,
+        )
+        # 4. Drop leading State Token and project the 8 Action Tokens to velocity field
+        act_out = self.out_norm(decoded[:, 1:, :])
+        return self.action_out(act_out)  # [B, CHUNK_SIZE, ACTION_DIM]
+
+    def compute_loss(
+        self,
+        vlm_tokens: torch.Tensor,
+        attention_mask: torch.Tensor,
+        proprio_state: torch.Tensor,
+        target_actions_norm: torch.Tensor,
+        aux_targets: torch.Tensor | None = None,
+        aux_weight: float = 0.3,
+    ) -> torch.Tensor:
+        bsz = target_actions_norm.shape[0]
+        device = target_actions_norm.device
+        dtype = target_actions_norm.dtype
+
+        memory = self.encode_memory(vlm_tokens)
+        pad_mask = attention_mask == 0  # True where padded (PyTorch convention)
+
+        x0 = torch.randn_like(target_actions_norm)
+        x1 = target_actions_norm
+        t = torch.rand(bsz, device=device, dtype=dtype)
+        t_view = t[:, None, None]
+
+        xt = (1.0 - t_view) * x0 + t_view * x1
+        target_vel = x1 - x0
+
+        pred_vel = self.forward_velocity(xt, t, memory, pad_mask, proprio_state)
+        flow_loss = F.mse_loss(pred_vel, target_vel)
+
+        if aux_targets is None:
+            return flow_loss
+
+        pooled_cond = self.token_pool(memory, attention_mask)
+        aux_pred = self.aux_head(pooled_cond)
+        in_fov = aux_targets[:, 3]
+        fov_bce = F.binary_cross_entropy_with_logits(aux_pred[:, 3], in_fov)
+        reg_per_sample = F.smooth_l1_loss(
+            aux_pred[:, :3], aux_targets[:, :3], reduction="none"
+        ).mean(dim=-1)
+        vis_count = in_fov.sum().clamp(min=1.0)
+        reg_loss = (reg_per_sample * in_fov).sum() / vis_count
+
+        return flow_loss + aux_weight * (fov_bce + reg_loss)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        vlm_tokens: torch.Tensor,
+        attention_mask: torch.Tensor,
+        proprio_state: torch.Tensor,
+        num_steps: int = 10,
+        seed: int = 42,
+        return_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        bsz = vlm_tokens.shape[0]
+        device = vlm_tokens.device
+        dtype = vlm_tokens.dtype
+
+        # Encode VLM memory once outside the Euler refinement loop
+        memory = self.encode_memory(vlm_tokens)
+        pad_mask = attention_mask == 0
+
+        gen = torch.Generator(device=device).manual_seed(seed)
+        x = torch.randn(
+            (bsz, self.chunk_size, self.action_dim),
+            generator=gen,
+            device=device,
+            dtype=dtype,
+        )
+        dt = 1.0 / num_steps
+
+        for i in range(num_steps):
+            t = torch.full((bsz,), i * dt, device=device, dtype=dtype)
+            vel = self.forward_velocity(x, t, memory, pad_mask, proprio_state)
+            x = x + vel * dt
+
+        actions_norm = torch.clamp(x, -1.0, 1.0)
+        if return_aux:
+            pooled_cond = self.token_pool(memory, attention_mask)
+            return actions_norm, self.aux_head(pooled_cond)
+        return actions_norm
+
+
+# ==========================================
+# CHECKPOINT CONFIG HELPERS
+# ==========================================
+def save_head_config(ckpt_dir: str, head_type: str, expert_layers: int) -> None:
+    """Saves action-head metadata so inference/eval scripts auto-detect the head architecture."""
+    cfg_path = os.path.join(ckpt_dir, "head_config.json")
+    with open(cfg_path, "w") as f:
+        json.dump({"head_type": head_type, "expert_layers": expert_layers}, f, indent=2)
+
+
+def load_head_config(ckpt_dir: str) -> dict:
+    """Loads head_config.json from a checkpoint (defaults to 'mlp' for legacy checkpoints)."""
+    cfg_path = os.path.join(ckpt_dir, "head_config.json")
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r") as f:
+            return json.load(f)
+    return {"head_type": "mlp", "expert_layers": 4}
+
+
+# ==========================================
 # END-TO-END VLA MODEL
 # ==========================================
 class AeroFlowVLA(nn.Module):
     """
     End-to-end Vision-Language-Action model:
-      SmolVLM-500M (LoRA-finetuned) -> AttentionPool -> OT-CFM FlowActionHead.
+      SmolVLM-500M (LoRA-finetuned) -> FlowActionHead (`mlp`) OR TransformerActionExpert (`transformer`).
     """
 
-    def __init__(self, vlm: nn.Module, cond_dim: int):
+    def __init__(
+        self,
+        vlm: nn.Module,
+        cond_dim: int,
+        head_type: str = "mlp",
+        expert_layers: int = 4,
+    ):
         super().__init__()
         self.vlm = vlm
-        self.action_head = FlowActionHead(
-            cond_dim=cond_dim,
-            state_dim=STATE_DIM,
-            action_dim=ACTION_DIM,
-            chunk_size=CHUNK_SIZE,
-        )
+        self.head_type = head_type.lower()
+        self.expert_layers = expert_layers
+
+        if self.head_type == "transformer":
+            self.action_head = TransformerActionExpert(
+                cond_dim=cond_dim,
+                state_dim=STATE_DIM,
+                action_dim=ACTION_DIM,
+                chunk_size=CHUNK_SIZE,
+                num_layers=expert_layers,
+            )
+        elif self.head_type == "mlp":
+            self.action_head = FlowActionHead(
+                cond_dim=cond_dim,
+                state_dim=STATE_DIM,
+                action_dim=ACTION_DIM,
+                chunk_size=CHUNK_SIZE,
+            )
+        else:
+            raise ValueError(f"Unknown head_type '{head_type}'. Expected 'mlp' or 'transformer'.")
 
     def extract_tokens(
         self,

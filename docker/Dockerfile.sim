@@ -1,0 +1,26 @@
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH="/root/.local/bin:${PATH}"
+WORKDIR /workspace
+
+RUN apt-get update && apt-get install -y \
+    git \
+    wget \
+    curl \
+    sudo \
+    lsb-release \
+    ca-certificates \
+    gnupg \
+    net-tools \
+    iputils-ping \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch release/1.15 https://github.com/PX4/PX4-Autopilot.git --recursive /workspace/PX4-Autopilot
+
+
+WORKDIR /workspace/PX4-Autopilot
+RUN bash ./Tools/setup/ubuntu.sh --no-nuttx
+
+#RUN git tag v1.15.0 && DONT_RUN=1 make px4_sitl gz_x500
+RUN git tag v1.15.0 && make px4_sitl_default

@@ -13,6 +13,7 @@ import json
 import os
 import random
 import shutil
+import time
 from datetime import datetime
 
 import requests
@@ -28,6 +29,7 @@ from model_vla import (
     build_aux_target_vector,
     build_proprio_vector,
     normalize_actions,
+    save_head_config,
 )
 
 
@@ -58,6 +60,10 @@ CKPT_DIR = os.getenv("CKPT_DIR", "checkpoints/flow_vla_v3")
 # in a 60 deg FOV is not lost to aggressive downsampling.
 DO_IMAGE_SPLITTING = os.getenv("DO_IMAGE_SPLITTING", "1") == "1"
 
+# Action head architecture selector: "mlp" (FlowActionHead) or "transformer" (TransformerActionExpert)
+HEAD_TYPE = os.getenv("HEAD_TYPE", "mlp").lower()
+EXPERT_LAYERS = int(os.getenv("EXPERT_LAYERS", "4"))  # Used when HEAD_TYPE="transformer"
+
 FRAME_DELTA = 2       # 2 steps at 5 Hz = 0.4 s gap between img_prev and img_curr
 SKIP_START_STEPS = 20 # Skip initial takeoff/settling frames
 STATE_DROPOUT = 0.5   # 50% proprioception dropout during training
@@ -70,7 +76,7 @@ GRAD_ACCUM_STEPS = int(os.getenv("GRAD_ACCUM_STEPS", "4"))
 EPOCHS = int(os.getenv("EPOCHS", "80"))
 PATIENCE = 12         # Early stopping patience on vision-only val loss
 LR_LORA = 2e-4
-LR_HEAD = 5e-4
+LR_HEAD = 4e-4
 VAL_SPLIT = 0.15
 SEED = 42
 
@@ -162,6 +168,23 @@ def notify_best(epoch: int, train_loss: float, val_loss_vision: float) -> None:
                 "utf-8"
             ),
             headers={"Title": "VLA: New Best Checkpoint"},
+            timeout=5,
+        )
+    except Exception as e:
+        print(f"[NOTIFY] Error: {e}")
+
+
+def notify_done(last_epoch: int, best_val_vision: float, reason: str) -> None:
+    if not NTFY_TOPIC:
+        return
+    try:
+        requests.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            data=(
+                f"Finished after epoch {last_epoch:03d} ({reason}) | "
+                f"Best Val(Vision): {best_val_vision:.4f}"
+            ).encode("utf-8"),
+            headers={"Title": "VLA: Training Finished"},
             timeout=5,
         )
     except Exception as e:
@@ -329,18 +352,30 @@ def main() -> None:
         else torch.float16
     )
     print(
-        f"[TRAIN] Device: {device} | Dtype: {dtype} | "
+        f"[TRAIN] Device: {device} | Dtype: {dtype} | Head: {HEAD_TYPE}"
+        f"{f' ({EXPERT_LAYERS}L)' if HEAD_TYPE == 'transformer' else ''} | "
         f"ImageSplitting: {DO_IMAGE_SPLITTING} | Batch: {BATCH_SIZE}x{GRAD_ACCUM_STEPS}"
     )
 
     # 1. Load processor and VLM backbone
     processor = AutoProcessor.from_pretrained(MODEL_ID)
     processor.image_processor.do_image_splitting = DO_IMAGE_SPLITTING
+    if not DO_IMAGE_SPLITTING:
+        # Prevent Idefics3ImageProcessor from upscaling images to default longest_edge=2048
+        # on CPU before encoding (fixes ~1.9s/batch CPU bottleneck in both training & inference).
+        processor.image_processor.size = {"longest_edge": 512}
 
     base_vlm = AutoModelForImageTextToText.from_pretrained(
         MODEL_ID,
         torch_dtype=dtype,
     ).to(device)
+
+    # Only enable gradient checkpointing when high-res image splitting is active
+    # (at DO_IMAGE_SPLITTING=False, VRAM stays well under 8 GB and training is ~25% faster).
+    if DO_IMAGE_SPLITTING:
+        base_vlm.config.use_cache = False
+        base_vlm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        base_vlm.enable_input_require_grads()
 
     # Apply LoRA to text attention (q,k,v,o_proj), SigLIP vision attention (out_proj),
     # and the multimodal connector projection (proj) so spatial features propagate cleanly.
@@ -355,7 +390,12 @@ def main() -> None:
     vlm.print_trainable_parameters()
 
     cond_dim = base_vlm.config.text_config.hidden_size
-    model = AeroFlowVLA(vlm=vlm, cond_dim=cond_dim).to(device)
+    model = AeroFlowVLA(
+        vlm=vlm,
+        cond_dim=cond_dim,
+        head_type=HEAD_TYPE,
+        expert_layers=EXPERT_LAYERS,
+    ).to(device)
 
     # 2. Contiguous temporal train/val split (prevents overlapping-frame data leakage)
     records, valid_indices = load_valid_indices(DATASET_DIR)
@@ -373,25 +413,26 @@ def main() -> None:
     val_ds = InterceptorDataset(DATASET_DIR, records, val_indices, augment=False)
 
     collate = make_collate_fn(processor)
+    num_workers = min(8, os.cpu_count() or 4)
     train_loader = DataLoader(
         train_ds,
         batch_size=BATCH_SIZE,
         shuffle=True,
         collate_fn=collate,
-        num_workers=4,
+        num_workers=num_workers,
         pin_memory=True,
         persistent_workers=True,
-        prefetch_factor=2,
+        prefetch_factor=4,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=BATCH_SIZE,
         shuffle=False,
         collate_fn=collate,
-        num_workers=4,
+        num_workers=num_workers,
         pin_memory=True,
         persistent_workers=True,
-        prefetch_factor=2,
+        prefetch_factor=4,
     )
 
     # 3. Optimizer and cosine LR scheduler
@@ -413,6 +454,9 @@ def main() -> None:
         model.train()
         train_loss_sum = 0.0
         optimizer.zero_grad(set_to_none=True)
+        epoch_t0 = time.perf_counter()
+        total_steps = len(train_loader)
+        log_every = max(1, total_steps // 10)  # Print ~10 progress updates per epoch
 
         for step, batch in enumerate(train_loader, start=1):
             proprio = batch["proprio_state"].to(device)
@@ -442,12 +486,21 @@ def main() -> None:
             scaler.scale(loss_scaled).backward()
             train_loss_sum += loss.item()
 
-            if step % GRAD_ACCUM_STEPS == 0 or step == len(train_loader):
+            if step % GRAD_ACCUM_STEPS == 0 or step == total_steps:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+
+            if step % log_every == 0 or step == total_steps:
+                elapsed = time.perf_counter() - epoch_t0
+                eta = (elapsed / step) * (total_steps - step)
+                print(
+                    f"  [Epoch {epoch:03d}] Step {step:4d}/{total_steps} | "
+                    f"Loss: {train_loss_sum / step:.4f} | {elapsed:.0f}s elapsed, ETA {eta:.0f}s",
+                    flush=True,
+                )
 
         scheduler.step()
         avg_train = train_loss_sum / max(1, len(train_loader))
@@ -509,6 +562,7 @@ def main() -> None:
             no_improve = 0
             model.vlm.save_pretrained(os.path.join(CKPT_DIR, "vlm_lora"))
             torch.save(model.action_head.state_dict(), os.path.join(CKPT_DIR, "action_head.pt"))
+            save_head_config(CKPT_DIR, HEAD_TYPE, EXPERT_LAYERS)
             processor.save_pretrained(os.path.join(CKPT_DIR, "processor"))
             marker = "  <-- BEST (Vision)"
             backup_best_to_drive(CKPT_DIR, epoch, avg_train, avg_val_full, avg_val_vis)
@@ -527,7 +581,10 @@ def main() -> None:
                 f"[TRAIN] Early stopping after {PATIENCE} epochs without improvement. "
                 f"Best vision val loss: {best_val_vision:.4f}"
             )
-            break
+            notify_done(epoch, best_val_vision, "early stopping")
+            return
+
+    notify_done(EPOCHS, best_val_vision, "all epochs completed")
 
 
 if __name__ == "__main__":

@@ -75,7 +75,7 @@ class LocalPredictor:
         import torch
         from peft import PeftModel
         from transformers import AutoModelForImageTextToText, AutoProcessor
-        from model_vla import AeroFlowVLA
+        from model_vla import AeroFlowVLA, load_head_config
 
         self.torch = torch
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -84,7 +84,11 @@ class LocalPredictor:
             if (self.device.type == "cuda" and torch.cuda.is_bf16_supported())
             else (torch.float16 if self.device.type == "cuda" else torch.float32)
         )
-        print(f"[EVAL] Loading local checkpoint '{ckpt_dir}' on {self.device} ({self.dtype})...")
+        head_cfg = load_head_config(ckpt_dir)
+        print(
+            f"[EVAL] Loading local checkpoint '{ckpt_dir}' on {self.device} ({self.dtype}) | "
+            f"Head: {head_cfg['head_type']}..."
+        )
         self.processor = AutoProcessor.from_pretrained(os.path.join(ckpt_dir, "processor"))
         base_vlm = AutoModelForImageTextToText.from_pretrained(
             MODEL_ID, torch_dtype=self.dtype
@@ -94,7 +98,12 @@ class LocalPredictor:
         ).merge_and_unload()
 
         cond_dim = base_vlm.config.text_config.hidden_size
-        self.model = AeroFlowVLA(vlm=vlm, cond_dim=cond_dim).to(self.device)
+        self.model = AeroFlowVLA(
+            vlm=vlm,
+            cond_dim=cond_dim,
+            head_type=head_cfg["head_type"],
+            expert_layers=head_cfg["expert_layers"],
+        ).to(self.device)
         self.model.action_head.load_state_dict(
             torch.load(
                 os.path.join(ckpt_dir, "action_head.pt"),
@@ -281,7 +290,15 @@ def main() -> None:
 
     if args.save_vis:
         os.makedirs(args.save_vis, exist_ok=True)
-    vis_stride = max(1, len(eval_indices) // max(1, args.vis_count))
+        # Prefer frames where the Oracle moves forward (vx > 0.5) so the green GT path is clearly visible
+        fwd_positions = [
+            pos for pos, idx in enumerate(eval_indices) if records[idx]["action"][0] > 0.5
+        ]
+        pool = fwd_positions if len(fwd_positions) >= args.vis_count else list(range(len(eval_indices)))
+        vis_step = max(1, len(pool) // max(1, args.vis_count))
+        vis_positions = set(pool[::vis_step][: args.vis_count])
+    else:
+        vis_positions = set()
     mirror_stride = max(1, len(eval_indices) // max(1, args.mirror_samples))
 
     img_dir = os.path.join(args.dataset, "images")
@@ -344,8 +361,8 @@ def main() -> None:
             if np.sign(pred_flip0[3]) == -np.sign(pred_vis0[3]):
                 mirror_flips += 1
 
-        # 5. Optional Oracle-vs-VLA comparison overlay
-        if args.save_vis and (k % vis_stride == 0):
+        # 5. Optional Oracle-vs-VLA comparison overlay (selected from forward-moving frames)
+        if k in vis_positions:
             out_img = os.path.join(args.save_vis, f"eval_step_{rec_curr['step']:06d}.jpg")
             save_comparison_image(img_curr, gt_chunk, pred_vis_chunk, rec_curr["step"], out_img)
 

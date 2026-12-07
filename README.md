@@ -91,6 +91,20 @@ flowchart TD
     FLOW -->|"10-Step Euler ODE\nt = 0 -> t = 1"| CHUNK["Physical Action Chunk [8 x 4]\n[[vx, vy, vz, yaw_rate], ...] (1.6 s)"]
 ```
 
+### Swappable OT-CFM Action Heads (`HEAD_TYPE=mlp` vs. `HEAD_TYPE=transformer`)
+
+`AeroFlowVLA` supports two interchangeable Flow-Matching action heads selected via the `HEAD_TYPE` environment variable (and automatically persisted in `head_config.json` inside each checkpoint):
+
+| Property | `HEAD_TYPE=mlp` (`FlowActionHead`) | `HEAD_TYPE=transformer` (`TransformerActionExpert`) |
+| :--- | :--- | :--- |
+| **Inspiration** | Lightweight OT-CFM MLP baseline | $\pi_0$ / SmolVLA Action Expert |
+| **Action Representation** | Flattened chunk (`8 × 4 = 32`) | 8 dedicated **Action Tokens** + learned step embeddings |
+| **Proprioception** | Concatenated 64-D MLP embedding | Prepended **State Token** (`[State, Act_0 .. Act_7]`) |
+| **Vision Conditioning** | Single 256-D `AttentionPool` vector | Direct **Cross-Attention** over all VLM sequence tokens |
+| **Temporal Modeling** | Implicit via dense layers | Explicit **Self-Attention** across all 8 chunk steps |
+| **Depth / Params** | 3 hidden layers (~0.25M params) | Configurable `EXPERT_LAYERS` (default `4` layers, ~3.2M params) |
+| **10-Step Euler Latency** | ~1 ms on GPU | ~4–6 ms on GPU |
+
 ### Key Design Choices
 1. **Two-Frame Temporal Input (`FRAME_DELTA = 2`, 0.4 s gap):** Provides implicit optical flow so the policy perceives both target bearing and relative motion.
 2. **High-Resolution Image Splitting (`do_image_splitting = True`):** Prevents a small `x500` quadrotor at 4–10 m distance from vanishing into an aggressive single-tile downsampling grid.
@@ -179,8 +193,10 @@ python3 train_flow_vla.py
 ```
 
 Key environment variables:
-* `DO_IMAGE_SPLITTING=1` (default `1` for high-resolution vision; set `0` if VRAM-constrained)
-* `BATCH_SIZE=8`, `GRAD_ACCUM_STEPS=4` (effective batch size = 32)
+* `HEAD_TYPE=transformer` (or `mlp` for the lightweight baseline; auto-detected at inference via `head_config.json`)
+* `EXPERT_LAYERS=4` (number of Transformer decoder layers when `HEAD_TYPE=transformer`)
+* `DO_IMAGE_SPLITTING=0` (single 512 px tile — fast training & real-time inference; set `1` for multi-tile high-res)
+* `BATCH_SIZE=16`, `GRAD_ACCUM_STEPS=2` (effective batch size = 32)
 * `EPOCHS=60`
 
 ### Step 3: Run Automated Offline Evaluation & Mirror-Symmetry Check

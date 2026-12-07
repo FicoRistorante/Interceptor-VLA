@@ -1,0 +1,95 @@
+services:
+  sim:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.sim
+    container_name: vla-sim
+    network_mode: host
+    environment:
+      - DISPLAY=${DISPLAY}
+      - QT_X11_NO_MITSHM=1
+      # Uncomment if Gazebo renders a black window or crashes under GPU acceleration:
+      # - LIBGL_ALWAYS_SOFTWARE=1
+      - QT_AUTO_SCREEN_SCALE_FACTOR=0
+      # Default 0.5 gives Gazebo/PX4 CPU headroom so sensor timeouts (MAG #0) do not trigger.
+      # Oracle & VLA client use PX4 sim_time directly, so the pipeline is fully RTF-invariant.
+      - PX4_SIM_SPEED_FACTOR=${PX4_SIM_SPEED_FACTOR:-0.5}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ./sim:/workspace/sim
+    devices:
+      - /dev/dri:/dev/dri
+    entrypoint: ["/bin/bash", "/workspace/sim/start_multi_drone.sh"]
+    stdin_open: true
+    tty: true
+
+  flight-core:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.rust
+    container_name: vla-flight-core
+    environment:
+      - CONTROL_MODE=ctbr
+      - T_HOVER=0.74
+    network_mode: host
+    volumes:
+      - ./rust-flight-core:/workspace/rust-flight-core
+      - cargo-cache:/usr/local/cargo/registry
+    depends_on:
+      - sim
+
+  target:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+    container_name: vla-target
+    environment:
+      # "random" switches every 18-28 s between lissajous, jinking, and stop_and_go
+      - TARGET_MODE=${TARGET_MODE:-random}
+      - MAX_TARGET_SPEED=${MAX_TARGET_SPEED:-1.4}
+    network_mode: host
+    volumes:
+      - ./data-gen:/workspace/data-gen
+    command: ["python3", "-u", "target_drone.py"]
+    depends_on:
+      - sim
+
+  oracle:
+    user: "${UID:-1000}:${GID:-1000}"
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+    container_name: vla-oracle
+    environment:
+      - DATASET_DIR=${DATASET_DIR:-/workspace/data-gen/episode_002}
+      - MAX_FRAMES=${MAX_FRAMES:-5000}
+      - ENABLE_PERTURB=${ENABLE_PERTURB:-1}
+    network_mode: host
+    volumes:
+      - ./data-gen:/workspace/data-gen
+    command: ["python3", "-u", "oracle.py"]
+    depends_on:
+      - flight-core
+      - target
+
+  vla-inference:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.vla
+    container_name: vla-inference
+    environment:
+      - CKPT_DIR=${CKPT_DIR:-checkpoints/flow_vla_v3}
+    network_mode: host
+    profiles: ["vla"]
+    volumes:
+      - ./vla-training:/workspace/vla-training
+      - hf-cache:/root/.cache/huggingface
+    command: ["python3", "-u", "vla_inference.py"]
+    depends_on:
+      - sim
+      - flight-core
+      - target
+
+volumes:
+  cargo-cache:
+  hf-cache:
